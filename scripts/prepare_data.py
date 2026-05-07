@@ -1,12 +1,18 @@
-"""One-time data preparation: convert xlsx → parquet with parsed numerics.
+"""Data preparation: convert xlsx -> parquet with parsed numerics.
 
 Run once after first install (or whenever raw xlsx files change):
 
     python scripts/prepare_data.py
+
+The script automatically discovers production data files matching the pattern
+``Produksi_*_HRC.xlsx`` (e.g. ``Produksi_2021_HRC.xlsx``,
+``Produksi_2022_HRC.xlsx``) so adding a new year is as simple as dropping the
+xlsx file into ``data/raw/`` and re-running this script.
 """
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from pathlib import Path
 
@@ -20,6 +26,7 @@ log = logging.getLogger("prepare_data")
 
 
 # Mapping: parquet output name -> (xlsx file basename, sheet name or None)
+# Production files are discovered dynamically (see _discover_production_files).
 SOURCES: dict[str, tuple[str, str | None]] = {
     "ft_ct_design": ("FT_CT_Design.xlsx", "Sheet1"),
     "hr_chem_std": ("HR_Chem_Std.xlsx", "Sheet1"),
@@ -28,8 +35,26 @@ SOURCES: dict[str, tuple[str, str | None]] = {
     "hr_thick_toler": ("HR_Thick_Toler.xlsx", "Sheet1"),
     "z001": ("Z001.xlsx", "Sheet1"),
     "chemical_design": ("Chemical_Design.xls", "Sheet1"),
-    "produksi_2021_hrc": ("Produksi_2021_HRC.xlsx", "2021 HRC"),
 }
+
+# Pattern for production xlsx files: Produksi_YYYY_HRC.xlsx
+_PROD_RE = re.compile(r"[Pp]roduksi_(\w+)_[Hh][Rr][Cc]\.xlsx?$")
+
+
+def _discover_production_files(raw_dir: Path) -> dict[str, tuple[str, str | None]]:
+    """Scan raw_dir for production xlsx files and return a SOURCES-style dict."""
+    found: dict[str, tuple[str, str | None]] = {}
+    for f in sorted(raw_dir.glob("Produksi_*_HRC.xls*")):
+        m = _PROD_RE.match(f.name)
+        if not m:
+            continue
+        year_tag = m.group(1)
+        parquet_name = f"produksi_{year_tag.lower()}_hrc"
+        # Try to guess the sheet name (usually "YYYY HRC" or first sheet)
+        sheet = f"{year_tag} HRC"
+        found[parquet_name] = (f.name, sheet)
+        log.info("  discovered production file: %s -> %s", f.name, parquet_name)
+    return found
 
 # Columns we KEEP as raw text (do not coerce to float). Everything else is
 # attempted as a number; if >=80% of non-null rows parse, the column becomes
@@ -67,7 +92,12 @@ def _coerce_numeric(series: pd.Series) -> tuple[pd.Series, bool]:
 
 def convert_one(src_path: Path, sheet: str | None, dst_path: Path) -> None:
     log.info("Reading %s [%s]", src_path.name, sheet)
-    df = pd.read_excel(src_path, sheet_name=sheet)
+    try:
+        df = pd.read_excel(src_path, sheet_name=sheet)
+    except ValueError:
+        # Sheet name not found — fall back to first sheet
+        log.warning("  sheet '%s' not found, falling back to first sheet", sheet)
+        df = pd.read_excel(src_path, sheet_name=0)
 
     # strip whitespace in column names
     df.columns = [str(c).strip() for c in df.columns]
@@ -95,9 +125,22 @@ def main() -> int:
     log.info("Raw dir   : %s", CONFIG.raw_dir)
     log.info("Parquet dir: %s", CONFIG.parquet_dir)
 
+    # Merge static sources + dynamically discovered production files
+    all_sources = dict(SOURCES)
+    prod_files = _discover_production_files(CONFIG.raw_dir)
+    if not prod_files:
+        # Backward compat: if no files match the glob, try the legacy name
+        legacy = CONFIG.raw_dir / "Produksi_2021_HRC.xlsx"
+        if legacy.exists():
+            prod_files["produksi_2021_hrc"] = (legacy.name, "2021 HRC")
+            log.info("  using legacy production file: %s", legacy.name)
+    all_sources.update(prod_files)
+    log.info("Total sources to convert: %d (%d production files)",
+             len(all_sources), len(prod_files))
+
     n_ok = 0
     n_err = 0
-    for name, (filename, sheet) in SOURCES.items():
+    for name, (filename, sheet) in all_sources.items():
         src = CONFIG.raw_dir / filename
         dst = CONFIG.parquet_dir / f"{name}.parquet"
         if not src.exists():
