@@ -18,7 +18,7 @@ from .tools._types import as_str, collect_images
 
 log = logging.getLogger(__name__)
 
-MAX_TOOL_ITERATIONS = 6
+MAX_TOOL_ITERATIONS = 12
 _MAX_RETRIES = 3
 _RETRY_BACKOFF = [1, 3, 9]
 
@@ -480,8 +480,28 @@ class PPDAgent:
                     "content": text,
                 })
 
+        # Gather any text the LLM already produced in the last assistant msg
+        fallback_text = ""
+        for m in reversed(self.messages):
+            if m.get("role") == "assistant" and m.get("content"):
+                fallback_text = m["content"]
+                break
+        if not fallback_text:
+            # Summarise tool results so the user still gets something useful
+            tool_results = [
+                m["content"][:500]
+                for m in self.messages
+                if m.get("role") == "tool" and m.get("content")
+            ]
+            if tool_results:
+                fallback_text = "\n\n".join(tool_results[-3:])
+            else:
+                fallback_text = (
+                    "(maaf, agent mencapai batas iterasi tool "
+                    "tanpa menghasilkan jawaban final.)"
+                )
         return AgentTurn(
-            text="(maaf, agent mencapai batas iterasi tool tanpa menghasilkan jawaban final.)",
+            text=fallback_text,
             image_paths=collected_images,
             tool_calls=called_tools,
             error="max_iterations_reached",
